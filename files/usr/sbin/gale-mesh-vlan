@@ -43,7 +43,8 @@ guard() {
 		[ -d $b/bridge ] || continue; b=${b##*/}; v=${b#br-uow}; p=$s.$v; case "$v" in ''|*[!0-9]*) continue ;; esac; [ "$(master $p)" = $b ] || continue
 		read n < /sys/class/net/$b/statistics/rx_packets; t=$(now); eval "o=\${N$v:-$n}; h=\${H$v:-0}; T=\${T$v:-$t}"; N=$((t - T)); [ $N -gt 0 ] || N=1
 		if [ $(((n - o) / N)) -gt $STORM ]; then h=$((h + 1)); else h=0; fi
-		[ $h -lt 3 ] || { ip link del $p; echo $t > $LOOP.$v; h=0; log "PROBLEM loop in network $v ($(((n - o) / N)) broadcasts per second): the wireless uplink leaves it for $((REST / 60)) minutes"; }
+		[ $h -lt 3 ] || { ip link del $p; echo $t > $LOOP.$v; h=0; log "PROBLEM loop in network $v ($(((n - o) / N)) broadcasts per second): the wireless uplink leaves it for $((REST / 60)) minutes"
+			sleep 1; echo 1 > /sys/class/net/$b/bridge/flush; }   # during a loop devices seem to be where they are not: learn again where they are
 		eval "N$v=$n; H$v=$h; T$v=$t"
 	done; done
 }

@@ -1,4 +1,4 @@
-version 26123006
+version 26123009
 release 25.12.7
 own before-github
 apk-mbedtls 3.0.5-r3

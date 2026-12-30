@@ -5,7 +5,9 @@ ip -n child link set wan nomaster; echo wan > /run/held; air; once > /dev/null; 
 ip -n child link del phy1-sta0; rm -f /run/held; ip -n child link set wan master br-lan; once > /dev/null; result "back on the cable" "$(reach iot $HA) $(ports)" "yes iotap wan.20"; result "nothing left behind" "$(ls /run/out 2>/dev/null)" ""
 # a newer add-on that holds the cable without telling us: a circle forms and the guard has to end it
 ip -n child link set wan nomaster; air; in_ child sh "$S" watch > /run/log & w=$!; sleep 1; a=$(got); in_ iot ping -c 1 -W 1 -b 10.0.20.255 > /dev/null 2>&1; sleep .3; b=$(got); result "circle forms in this test" "$([ $((b - a)) -gt 5000 ] && echo yes || echo only $((b - a)) packets)" yes
-i=0; while [ $i -lt 20 ] && ! grep -q PROBLEM /run/log; do sleep .5; i=$((i + 1)); done; sleep 1; a=$(got); sleep 1; b=$(got); result "guard ends it" "$([ $((b - a)) -lt 200 ] && echo ok || echo $((b - a)) packets)" ok; result "IoT keeps working over the cable" "$(reach iot $HA) $(ports)" "yes iotap wan.20"
+i=0; while [ $i -lt 20 ] && ! grep -q PROBLEM /run/log; do sleep .5; i=$((i + 1)); done; sleep 1; a=$(got); sleep 1; b=$(got); result "guard ends it" "$([ $((b - a)) -lt 200 ] && echo ok || echo $((b - a)) packets)" ok; at() { in_ child bridge fdb show br br-uow20 | grep "^$(in_ iot cat /sys/class/net/iot0/address)" | cut -d' ' -f3; }; sleep 1; result "does not look for the IoT device in the wrong place" "$(at | grep -v iotap)" ""
+# the access point has learned wrong places too, until a device sends something. Home Assistant always does, here it has to be made to
+in_ ha ping -c 1 -W 1 -b 10.0.20.255 > /dev/null 2>&1; result "IoT keeps working over the cable" "$(reach iot $HA) $(reach ha 10.0.20.50) $(ports)" "yes yes iotap wan.20"
 sleep 2; result "wireless side stays out" "$(ports)" "iotap wan.20"; kill $w; grep PROBLEM /run/log | sed 's/^/     /'
 once > /dev/null; result "also for the next look" "$(ports)" "iotap wan.20"; GALE_REST=0 in_ child sh "$S" once > /dev/null; result "and may return after the pause" "$(ports)" "iotap phy1-sta0.20 wan.20"; ip -n child link del phy1-sta0
 done_ cable
