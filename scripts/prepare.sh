@@ -3,7 +3,8 @@
 # result: out/versions.new (release, checksum of our own files, every package with its version) and out/root (the packages, unpacked)
 # Needs a path without spaces. WORK keeps downloads for the next run; RELEASE picks a certain release.
 set -euo pipefail; cd "$(dirname "$0")/.."; TOP=$PWD; WORK=${WORK:-$TOP/work}; mkdir -p "$WORK/dl" out; WORK=$(cd "$WORK"; pwd)
-B=https://downloads.openwrt.org; S=$(cat series); get() { curl -fsS --retry 5 --retry-delay 5 --connect-timeout 20 "$@"; }
+B=https://downloads.openwrt.org; S=$(cat series); # a download that hangs (under 50 KB/s for 20 s) is started again
+get() { curl -fsS --retry 8 --retry-delay 5 --connect-timeout 20 --speed-limit 50000 --speed-time "${STALL:-20}" "$@"; }
 all=$(get $B/.versions.json | grep -oE "\"${S//./\\.}\.[0-9]+\"" | tr -d '"' | sort -Vur)
 for R in ${RELEASE:-$all}; do F=openwrt-imagebuilder-$R-ipq40xx-chromium.Linux-x86_64; U=$B/releases/$R/targets/ipq40xx/chromium; get "$U/sha256sums" 2>/dev/null | grep " \*$F.tar.zst$" > out/builder.sha && break; done   # a brand-new release may not be complete yet
 [ -s out/builder.sha ] || { echo "no image builder found for OpenWrt $S"; exit 1; }
