@@ -1,6 +1,6 @@
-version 26123009
+version 26123010
 release 25.12.7
-own before-github
+own f9f301cb788d2631
 apk-mbedtls 3.0.5-r3
 ath10k-board-qca4019 20261019-r3
 ath10k-firmware-qca4019-ct 2023.04.04-r1
