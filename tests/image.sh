@@ -11,6 +11,8 @@ ok "own programs can be started" '[ -z "$(find "$R"/usr/sbin/gale-* "$R"/etc/ini
 for s in gale-update gale-settings gale-check gale-ha gale-mesh-vlan gale-steer gale-leds unifi-openwrt; do ok "$s starts with the system" 'ls "$R"/etc/rc.d/S*$s > /dev/null 2>&1'; done
 for s in dnsmasq odhcpd uhttpd snmpd; do ok "$s does not start" '! ls "$R"/etc/rc.d/S*$s > /dev/null 2>&1'; done
 ok "runs from memory, not from the damaged settings area" 'grep -q "mount_root ram" "$R/lib/preinit/80_mount_root" && ! grep -q mount_root "$R/etc/init.d/done"'
+ok "does not take the router's address while it starts" '! grep -q "192.168.1.1\"" "$R/lib/preinit/00_preinit.conf" && grep -q "^pi_ip=\"192.168.77.1\"" "$R/lib/preinit/00_preinit.conf"'
+ok "the clock service starts again once the network is up" 'grep -q "sysntpd restart" "$R/etc/hotplug.d/iface/90-gale-clock"'
 ok "reset button erases our saved settings" 'grep -q "gale-settings erase" "$R/etc/rc.button/reset"'
 ok "IoT devices are not thrown off for missed replies" 'grep -q "config.disassoc_low_ack = 0" "$R/usr/share/ucode/wifi/ap.uc"'
 # what our scripts expect from the add-on: if a new version words or stores these differently, the Update button or first setup would break

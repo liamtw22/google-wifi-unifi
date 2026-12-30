@@ -8,6 +8,8 @@ patched() { [ "$(diff "$R/$1" "$F/$1" | grep -c "^$2")" = "$3" ] || { echo "Open
 # run from memory instead of the settings area, which this unit's storage would damage
 sed 's/^\tmount_root start .*/\tmount_root ram/' "$R/lib/preinit/80_mount_root" > "$F/lib/preinit/80_mount_root"; patched lib/preinit/80_mount_root ">.*mount_root ram$" 1
 sed '/^\tmount_root done$/d' "$R/etc/init.d/done" > "$F/etc/init.d/done"; patched etc/init.d/done "<.*mount_root done$" 1; ! grep -q mount_root "$F/etc/init.d/done"
+# OpenWrt takes 192.168.1.1 for a few seconds at every start, and for as long as its safe mode runs. In many homes that is the router, so use another one
+sed -e 's/^pi_ip="192.168.1.1"$/pi_ip="192.168.77.1"/' -e 's/^pi_broadcast="192.168.1.255"$/pi_broadcast="192.168.77.255"/' "$R/lib/preinit/00_preinit.conf" > "$F/lib/preinit/00_preinit.conf"; patched lib/preinit/00_preinit.conf ">.*192.168.77" 2
 sed -e 's/^OVERLAY=.*/OVERLAY=memory/' -e 's/factoryreset -y/gale-settings erase/' "$R/etc/rc.button/reset" > "$F/etc/rc.button/reset"; patched etc/rc.button/reset ">" 2; grep -q "gale-settings erase" "$F/etc/rc.button/reset"
 # devices on the separate networks (IoT) are not thrown off for missing a few replies; phones and laptops keep the normal rule
 sed "s/^\tconfig.bridge = config.network_bridge;/&\n\tif (index(config.network_bridge ?? '', 'br-uow') == 0)\n\t\tconfig.disassoc_low_ack = 0;/" "$R/usr/share/ucode/wifi/ap.uc" > "$F/usr/share/ucode/wifi/ap.uc"; patched usr/share/ucode/wifi/ap.uc ">" 2

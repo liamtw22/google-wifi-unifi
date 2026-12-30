@@ -1,0 +1,3 @@
+# The clock service starts before the network has an address and then keeps an empty copy of the name server settings in its sandbox, so it
+# never finds a time server (OpenWrt only avoids this with dnsmasq running). Start it again as soon as the network is up.
+[ "$ACTION" = ifup ] && [ "$INTERFACE" = lan ] && /etc/init.d/sysntpd restart
