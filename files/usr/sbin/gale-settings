@@ -1,0 +1,59 @@
+#!/bin/sh
+# Keeps this access point's settings on storage that damages some writes. The live settings are in memory; copies go to two places
+# on the storage in turn (80 and 96 MB into the disk, inside the system partition but far behind the system). Blocks are counted from
+# the start of the disk, because the partition itself is not lined up with the chip. The damage only hits bytes 3400 and 3464 of a 4 KB block, so only the first 3 KB of each is used. Every copy is read back, damaged 4 KB blocks are rewritten, and a checksum decides at start-up which copy is good.
+# usage: gale-settings load <file> | save | watch | erase | status
+DEV=${GALE_DEV:-/dev/mmcblk0}; SLOTS=${GALE_SLOTS:-"20480 24576"}; MAX=160; W=/tmp/.gale-settings; umask 077
+log() { logger -t gale-settings "$*" 2>/dev/null; [ -t 1 ] || [ -n "$GALE_VERBOSE" ] && echo "$*"; return 0; }
+sum() { sha256sum | cut -d' ' -f1; }
+rd() { dd if=$DEV bs=4096 skip=$1 count=$2 iflag=direct 2>/dev/null; }
+# prints "seq length checksum" if the header is intact
+head_of() {
+	set -- $(rd $1 1 | head -c 200 | tr -cd 'A-Za-z0-9 \n' | head -n 1)
+	[ "$1" = GALESET1 ] && [ $# = 5 ] && [ "$(echo "$2 $3 $4" | sum)" = "$5" ] && echo "$2 $3 $4"
+}
+# copies a slot's settings to a file if its checksum is right
+fetch() {
+	local slot=$1 out=$2 h; h=$(head_of $slot) || return 1; set -- $h
+	[ "$2" -gt 0 ] && [ "$2" -le $((MAX * 3072)) ] || return 1
+	local n=$((($2 + 3071) / 3072)) i=0; rd $((slot + 1)) $n > $W.u
+	while [ $i -lt $n ]; do dd if=$W.u bs=4096 skip=$i count=1 2>/dev/null | head -c 3072; i=$((i + 1)); done | head -c $2 > $out; rm -f $W.u
+	[ "$(sum < $out)" = "$3" ]
+}
+best() { # slot of the newest good copy
+	local s h q=0 b=; for s in $SLOTS; do fetch $s $W.t && { h=$(head_of $s); [ "${h%% *}" -gt $q ] && { q=${h%% *}; b=$s; }; }; done; rm -f $W.t; echo "$q $b"
+}
+put() { # writes a file at a block and makes sure it is stored correctly
+	local f=$1 at=$2 n r=0 b k; n=$((($(wc -c < $f) + 4095) / 4096))
+	dd if=$f of=$DEV bs=4096 seek=$at conv=notrunc,fsync oflag=direct 2>/dev/null || return 1
+	while :; do
+		sync; echo 3 > /proc/sys/vm/drop_caches; rd $at $n > $W.r; cmp -s $f $W.r && { sleep 1; rd $at $n | cmp -s $f - && { rm -f $W.r; return 0; }; }
+		r=$((r + 1)); [ $r -gt 12 ] && return 1
+		for b in $(cmp -l $f $W.r 2>/dev/null | awk '{b=int(($1-1)/4096); if(!(b in s)){s[b]=1; print b}}'); do k=$((r % 3)); [ $k -gt $b ] && k=$b; dd if=$f of=$DEV bs=4096 skip=$((b - k)) seek=$((at + b - k)) count=$((k + 1)) conv=notrunc,fsync oflag=direct 2>/dev/null; FIXED=$((FIXED + 1)); done
+	done
+}
+store() { # saves a file as the newest copy, replacing the older of the two
+	local f=$1 len t s q i; len=$(wc -c < $f); [ $len -gt 0 ] && [ $len -le $((MAX * 3072)) ] || { log "not saved: size $len"; return 1; }
+	set -- $(best); q=$1; for s in $SLOTS; do [ "$s" != "$2" ] && t=$s; done; FIXED=0; q="$((q + 1)) $len $(sum < $f)"
+	i=0; while [ $((i * 3072)) -lt $len ]; do dd if=$f bs=3072 skip=$i count=1 2>/dev/null | dd bs=4096 conv=sync 2>/dev/null; i=$((i + 1)); done > $W.p; echo "GALESET1 $q $(echo "$q" | sum)" | dd of=$W.h bs=4096 conv=sync count=1 2>/dev/null
+	put $W.p $((t + 1)) && put $W.h $t && fetch $t $W.t && cmp -s $W.t $f; s=$?; rm -f $W.p $W.h $W.t $W.r
+	[ $s = 0 ] && log "settings saved (copy ${q%% *}, $len bytes, $FIXED damaged blocks repaired)" || log "settings NOT saved, the previous copy stays in use"; return $s
+}
+files() { cd /; find etc/config etc/unifi-openwrt etc/dropbear etc/passwd etc/shadow etc/group -type f ! -path '*/system_cfg.history/*' ! -name '*.tmp' ! -name 'unhandled.json*' ! -name '*.apk-new' 2>/dev/null | sort; }
+state() { cd /; files | xargs md5sum 2>/dev/null | md5sum; }
+save() { ( cd /; files | tar czf $W.tgz -T - ) && store $W.tgz; local r=$?; rm -f $W.tgz; return $r; }
+# only one save or check at a time: two at once would mix their data in the same place
+locked() { ( flock 9; "$@" ) 9> $W.lock; }
+status() { local s; for s in $SLOTS; do echo "slot $s: $(head_of $s || echo empty) $(fetch $s $W.t && echo good || echo -)"; done; rm -f $W.t; }
+erase() { local s; for s in $SLOTS; do dd if=/dev/zero of=$DEV bs=4096 seek=$s count=1 conv=notrunc,fsync oflag=direct 2>/dev/null; done; }
+case "$1" in
+load) set -- $(best) "$2"; [ $# = 3 ] || exit 1; fetch $2 "$3" || { rm -f "$3"; exit 1; } ;;
+store) locked store "$2" ;;
+save) locked save ;;
+erase) touch $W.erased; locked erase; log "saved settings erased" ;;
+status) locked status ;;
+watch) # saves once the settings have been stable for two checks; after many saves it slows down to spare the storage
+	done=$(cat $W.sum 2>/dev/null); last=; n=0
+	while :; do now=$(state); if [ "$now" != "$done" ] && [ "$now" = "$last" ] && [ ! -f $W.erased ] && [ ! -f /tmp/.gale-trial ]; then locked save && { done=$now; n=$((n + 1)); }; [ $n -gt 12 ] && sleep 900; fi; last=$now; sleep 15; done ;;
+*) grep "^# usage" "$0"; exit 1 ;;
+esac

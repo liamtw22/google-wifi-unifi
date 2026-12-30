@@ -1,0 +1,13 @@
+#!/bin/sh
+# Lets the two Wi-Fi radios use their own processor cores (3 and 4) instead of sharing core 1 with the Ethernet ports.
+# Off unless gale.tune.wifi_cores is 1. usage: gale-tune on | off | apply | status
+irqs() { grep ath10k /proc/interrupts | cut -d: -f1; }
+apply() { local n=2 i; for i in $(irqs); do if [ "$(uci -q get gale.tune.wifi_cores)" = 1 ]; then echo $((1 << n)) > /proc/irq/$i/smp_affinity; n=$((n + 1)); else echo f > /proc/irq/$i/smp_affinity; fi; done; }
+sw() { touch /etc/config/gale; uci set gale.tune=tune; uci set gale.tune.wifi_cores=$1; uci commit gale; apply; }
+case "$1" in
+on) sw 1 ;;
+off) sw 0 ;;
+apply) apply ;;
+status) for i in $(irqs); do echo "radio interrupt $i may use cores $(cat /proc/irq/$i/smp_affinity_list), used $(cat /proc/irq/$i/effective_affinity_list)"; done ;;
+*) grep "usage" "$0" | head -n 1; exit 1 ;;
+esac

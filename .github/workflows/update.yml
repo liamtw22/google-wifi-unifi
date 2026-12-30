@@ -1,0 +1,142 @@
+# Looks for new versions of OpenWrt, the UniFi add-on and all packages. If there are any: builds, tests, signs and publishes.
+# Units look at the newest release every hour. Nothing installs itself: that takes a click in UniFi or Home Assistant.
+name: Update
+
+on:
+  schedule:
+    - cron: '23 1,7,13,19 * * *'
+  push:
+    branches: [main]
+    paths: ['files/**', 'keys/**', 'scripts/**', 'tests/**', '.github/workflows/**', packages.txt, series]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if nothing is new
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: update
+
+jobs:
+  build:
+    name: Check, build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
+      note: ${{ steps.plan.outputs.note }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            work/*.tar.zst
+            work/dl
+          key: downloads-${{ hashFiles('versions.txt', 'packages.txt') }}
+          restore-keys: downloads-
+      - name: What is published today?
+        run: bash scripts/prepare.sh
+      - name: Is any of it new?
+        id: plan
+        env:
+          FORCE: ${{ inputs.force && 'force' || '' }}
+        run: bash scripts/plan.sh $FORCE && cat out/plan >> "$GITHUB_OUTPUT"
+      - name: Build
+        if: steps.plan.outputs.build == 'yes'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: bash scripts/build.sh "$VERSION" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download"
+      - name: Test
+        if: steps.plan.outputs.build == 'yes'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static squashfs-tools iputils-ping > /dev/null
+          sudo bash tests/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.build == 'yes'
+        with:
+          name: image
+          path: |
+            out/gw-*.bin
+            out/versions.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Sign and publish
+    needs: build
+    if: needs.build.outputs.build == 'yes' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      NOTE: ${{ needs.build.outputs.note }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: out
+      - name: Sign
+        id: sign
+        env:
+          SIGN_KEY: ${{ secrets.SIGN_KEY }}
+        run: |
+          if [ -z "$SIGN_KEY" ]; then echo "::warning::The secret SIGN_KEY is not set yet: built and tested, but not published"; exit 0; fi
+          bash scripts/sign.sh "$VERSION" "$NOTE" && echo "done=yes" >> "$GITHUB_OUTPUT"
+      - name: Publish
+        if: steps.sign.outputs.done == 'yes'
+        run: |
+          gh release create "v$VERSION" "out/gw-$VERSION.bin" out/latest out/latest.sig out/versions.txt --latest --title "$VERSION" --notes "$NOTE"
+      - name: Note what is in it
+        if: steps.sign.outputs.done == 'yes'
+        run: |
+          cp out/versions.txt versions.txt
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add versions.txt; git commit -m "$VERSION: $NOTE"; git pull --rebase; git push
+      - name: Keep the newest three
+        if: steps.sign.outputs.done == 'yes'
+        run: gh release list --limit 50 --json tagName --jq '.[3:][].tagName' | while read -r t; do gh release delete "$t" --cleanup-tag --yes; done
+      - name: Can units get it?
+        if: steps.sign.outputs.done == 'yes'
+        run: |
+          u="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download"; read -r v sha bytes file < out/latest
+          for i in $(seq 12); do curl -fsSL "$u/latest" | cmp -s - out/latest && break; sleep 10; done
+          curl -fsSL "$u/latest.sig" | cmp - out/latest.sig; [ "$(curl -fsSL "$u/$file" | sha256sum | cut -d" " -f1)" = "$sha" ]
+
+  tell:
+    name: Tell the owner if something needs a look
+    needs: [build, publish]
+    if: always() && github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: An update could not be built, tested or published
+        if: contains(needs.*.result, 'failure')
+        run: |
+          t="An update did not get through"
+          [ -n "$(gh issue list --state open --search "$t in:title" --json number --jq '.[].number')" ] || gh issue create --title "$t" --body "The newest versions did not build or did not pass the tests, so nothing was published and units keep what they have. Details: $RUN. It is tried again four times a day, and this issue closes itself once it works."
+      - name: It works again
+        if: needs.build.result == 'success' && !contains(needs.*.result, 'failure')
+        run: gh issue list --state open --search "An update did not get through in:title" --json number --jq '.[].number' | while read -r i; do gh issue close "$i" --comment "Works again, see $RUN."; done
+      - name: A new OpenWrt series is out
+        run: |
+          mine=$(curl -fsSL "https://raw.githubusercontent.com/$GH_REPO/$GITHUB_SHA/series"); new=$(curl -fsS --retry 5 https://downloads.openwrt.org/.versions.json | sed -n 's/.*"stable_version": *"\([0-9]*\.[0-9]*\)\..*/\1/p')
+          [ -n "$new" ] && [ "$new" != "$mine" ] || exit 0; t="OpenWrt $new is out"
+          [ -n "$(gh issue list --state all --search "$t in:title" --json number --jq '.[].number')" ] || gh issue create --title "$t" --body "Builds stay on the $mine series, which still gets fixes. Moving to a new series needs a look first; after that, change the file \"series\"."

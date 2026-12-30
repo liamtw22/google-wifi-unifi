@@ -1,0 +1,6 @@
+# brings back the saved settings before OpenWrt starts; the normal config restore in 80_mount_root unpacks them
+gale_restore() {
+	for i in 1 2 3 4 5; do [ -b /dev/mmcblk0 ] && break; sleep 1; done
+	/usr/sbin/gale-settings load /sysupgrade.tgz && touch /tmp/.gale-restored && echo "gale: settings restored" > /dev/kmsg || echo "gale: no saved settings, using defaults" > /dev/kmsg
+}
+boot_hook_add preinit_mount_root gale_restore

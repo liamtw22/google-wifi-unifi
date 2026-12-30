@@ -1,0 +1,33 @@
+#!/bin/sh
+# First-start settings for a Google Wifi as a UniFi-managed access point. They also apply if the saved settings are ever lost.
+# Safe on a home network: asks the network for an address, never hands out addresses itself, no web page, no password logins for root.
+if [ ! -f /tmp/.gale-restored ]; then   # only when there are no saved settings
+br=$(uci show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p" | head -n 1)
+[ -n "$br" ] && uci batch <<UCI
+delete network.$br.ports
+add_list network.$br.ports='lan'
+add_list network.$br.ports='wan'
+UCI
+for s in network.wan network.wan6 network.lan.ipaddr network.lan.netmask network.lan.ip6assign dhcp.wan dhcp.lan.dhcpv6 dhcp.lan.ra dhcp.lan.ra_slaac dhcp.lan.ra_flags lldpd.config.interface; do uci -q delete $s; done
+uci batch <<'UCI'
+set network.lan.proto='dhcp'
+set dhcp.lan.ignore='1'
+set dhcp.lan.dhcpv4='disabled'
+set system.@system[0].hostname='google-wifi'
+set dropbear.@dropbear[0].RootPasswordAuth='off'
+set unifi-openwrt.main.model='U7PG2'
+set unifi-openwrt.main.inform_url='http://192.168.1.1:8080/inform'
+set unifi-openwrt.main.uplink_port='wan'
+set unifi-openwrt.main.apply='1'
+set unifi-openwrt.main.hw_caps='16386'
+set unifi-openwrt.main.mesh_uplink='1'
+set unifi-openwrt.main.enabled='1'
+UCI
+uci -q get lldpd.config >/dev/null && uci add_list lldpd.config.interface='wan'
+# details of one home, in an image that was built with them (never in a published one)
+[ -f /etc/gale-home ] && uci batch < /etc/gale-home
+uci commit
+fi
+# no password login for root; safe mode over the cable still works, because it uses the original file
+sed -i 's/^root::/root:!:/' /etc/shadow
+exit 0

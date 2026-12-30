@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# The UniFi add-on finds the light's colours by names like "blue:status"; this unit calls them LED0_Blue and so on, which made every
+# colour come out white. This adds the names it looks for, next to the original ones, which the system itself uses.
+START=94
+
+boot() { start; }
+
+start() {
+	local d=/sys/class/leds n=/tmp/.gale-leds l c
+	[ -e $d/blue:status ] && return 0
+	[ -e $d/LED0_Red/brightness ] && [ -e $d/LED0_Green/brightness ] && [ -e $d/LED0_Blue/brightness ] || return 0
+	rm -rf $n; mkdir -p $n
+	for l in $d/*; do ln -s "$(readlink -f $l)" "$n/${l##*/}"; done
+	for c in Red Green Blue; do ln -s "$(readlink -f $d/LED0_$c)" "$n/$(echo $c | tr A-Z a-z):status"; done
+	mount --bind $n $d || logger -t gale-leds "could not add the light names"
+}

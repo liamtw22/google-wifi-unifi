@@ -1,0 +1,87 @@
+#!/bin/sh
+# Installs a new system over the network. The unit keeps two copies, A and B: an update goes to the copy that is not running, is checked and
+# repaired, and gets one trial start. If the trial does not come up properly, the startup firmware goes back to the copy that worked.
+# usage: gale-update status | install <image> <sha256> | back | trial | check
+DEV=${GALE_DEV:-/dev/mmcblk0}; GPT=/usr/lib/gale/gpt.uc; W=${GALE_TMP:-/tmp/.gale-update.$$}; N=${GALE_NOTES:-/etc/unifi-openwrt}; CMDLINE=${GALE_CMDLINE:-/proc/cmdline}; MAXROOT=61440
+say() { logger -t gale-update "$*" 2>/dev/null; echo "$*"; }
+die() { say "STOPPED: $*"; rm -rf $W; exit 1; }
+trap 'rm -rf $W' EXIT
+lock() { exec 8> /tmp/.gale-update.lock; if [ "$1" = wait ]; then flock 8; else flock -n 8 || die "another update or check is running"; fi; }
+rd() { dd if=$DEV bs=4096 skip=$1 count=$2 iflag=direct 2>/dev/null; }
+sectors() { [ -b $DEV ] && cat /sys/class/block/${DEV##*/}/size || echo $GALE_SECTORS; }
+slot() { sed -n 's/.*root=PARTUUID=5452574f-2211-4433-5566-778899aabb0\([13]\)\/PARTNROFF=1.*/\1/p' $CMDLINE | tr 13 AB; }
+# stores a file at a 4 KB block, reads it back and rewrites damaged blocks until it is right ("fix": only rewrites what is wrong)
+put() {
+	local f=$1 at=$2 n r=0 b k; n=$((($(wc -c < $f) + 4095) / 4096)); FIXED=0
+	[ "$3" = fix ] || dd if=$f of=$DEV bs=4096 seek=$at conv=notrunc,fsync oflag=direct 2>/dev/null || return 1
+	while :; do
+		sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; rd $at $n | cmp -l $f - 2>/dev/null | awk '{b=int(($1-1)/4096); if(!(b in s)){s[b]=1; print b}}' > $W/bad
+		[ -s $W/bad ] || { rd $at $n | cmp -s $f - && return 0; }
+		r=$((r + 1)); [ $r -gt 12 ] && return 1
+		while read b; do k=$((r % 3)); [ $k -gt $b ] && k=$b; dd if=$f of=$DEV bs=4096 skip=$((b - k)) seek=$((at + b - k)) count=$((k + 1)) conv=notrunc,fsync oflag=direct 2>/dev/null; FIXED=$((FIXED + 1)); done < $W/bad
+	done
+}
+table() { dd if=$DEV bs=512 count=34 2>/dev/null > $W/table && ucode $GPT show $W/table > $W/flags; }
+flag() { awk -v s=$1 -v c=$2 '$1==s{print $c}' $W/flags; } # 2 start, 3 priority, 4 tries, 5 good
+# sets both copies' flags. The backup table goes first, so one good table exists at every moment
+flags() {
+	local d; d=$(sectors); table || return 1; ucode $GPT edit $W/table $W/new $W/newb $d "$1" "$2" || return 1
+	{ rd $((d / 8 - 5)) 5 | head -c 3584; cat $W/newb; } > $W/nb; [ $(wc -c < $W/nb) = 20480 ] || return 1; head -c 16384 $W/new > $W/np
+	put $W/nb $((d / 8 - 5)) && put $W/np 0 && dd if=$DEV bs=512 count=34 2>/dev/null | cmp -s - $W/new
+}
+# a copy's content: kernel area plus the used part of the system area. Copy A starts 1 KB into a 4 KB block
+part() { local n=$((($2 + 5119) / 4096)); if [ $1 = A ]; then rd 4 $n | tail -c +1025; else rd 32768 $n; fi | head -c $2; }
+size_of() { local at=32802 n; [ $1 = B ] && at=294912; n=$(dd if=$DEV bs=512 skip=$at count=1 2>/dev/null | tail -c +41 | hexdump -n 4 -e '1/4 "%u"'); [ "${n:-0}" -gt 1000000 ] && [ $n -lt $((MAXROOT * 1024)) ] && echo $((16777216 + n)); }
+sum_of() { part $1 $2 | sha256sum | cut -d' ' -f1; }
+res() { echo "$*"; logger -t gale-check "$*" 2>/dev/null; }
+# compares one copy with the checksum noted when it was installed, and repairs it from the other copy if that holds the same version
+check_copy() {
+	local c=$1 o l want have at=32768 cut=0; o=$(echo $c | tr AB BA); [ "$(flag $c 2)" -gt 0 ] || return 0
+	[ "$(flag $c 5)" = 1 ] || { res "PROBLEM copy $c is not usable, so there is no fallback until the next update"; return; }
+	if [ -s $N/copy-$c ]; then read l want < $N/copy-$c; else l=$(size_of $c); [ -n "$l" ] || { res "PROBLEM copy $c is damaged and has no noted checksum"; return; }; want=$(sum_of $c $l); mkdir -p $N; echo "$l $want" > $N/copy-$c; res "OK copy $c: checksum noted for the first time"; return; fi
+	[ "$(sum_of $c $l)" = "$want" ] && { res "OK copy $c"; return; }
+	[ "$(cat $N/copy-$o 2>/dev/null)" = "$l $want" ] && [ "$(sum_of $o $l)" = "$want" ] || { res "PROBLEM copy $c is damaged and copy $o cannot repair it: install the update again"; return; }
+	[ $c = A ] && { at=4; cut=1024; }; { rd $at 1 | head -c $cut; part $o $l; rd $at $(((l + cut + 4095) / 4096)) | tail -c +$((l + cut + 1)); } > $W/right
+	put $W/right $at fix; rm -f $W/right; [ "$(sum_of $c $l)" = "$want" ] && res "REPAIRED copy $c: $FIXED damaged blocks restored from copy $o" || res "PROBLEM copy $c is damaged and could not be repaired"
+}
+check_table() {
+	local d m b; d=$(sectors); dd if=$DEV bs=512 count=34 2>/dev/null > $W/m; dd if=$DEV bs=512 skip=$((d - 33)) count=33 2>/dev/null > $W/b
+	set -- $(ucode $GPT check $W/m $W/b); m=$1; b=$2; [ "$m$b$3" = okoksame ] && { res "OK partition tables"; table; return; }
+	[ "$m" = ok ] || [ "$b" = ok ] || { res "PROBLEM both partition tables are damaged: do not unplug or restart this unit, get help first"; return 1; }
+	[ "$m" = ok ] || { ucode $GPT rebuild $W/m $W/b $W/fixed $d && head -c 16384 $W/fixed > $W/np && put $W/np 0; }
+	table && [ "$(flag B 2)" -gt 0 ] && flags "A=$(flag A 3),$(flag A 4),$(flag A 5)" "B=$(flag B 3),$(flag B 4),$(flag B 5)" && res "REPAIRED partition table (main $m, backup $b)" || { res "PROBLEM partition table could not be repaired (main $m, backup $b)"; return 1; }
+}
+mkdir -p $W; S=$(slot); O=$(echo $S | tr AB BA)
+case "$1" in
+status)
+	table || die "cannot read the partition table"; echo "running copy: ${S:-unknown}, version $(. /etc/openwrt_release; echo $DISTRIB_RELEASE) $(cat /etc/gale-version 2>/dev/null)"; [ -f /tmp/.gale-trial ] && echo "this start is a trial"
+	awk -v s="$S" '{print "copy " $1 ": " ($2==0 ? "not set up" : ($5 ? "good" : ($3 ? "waiting for its trial start" : ($1==s ? "on trial now" : "not usable"))) ", priority " $3)}' $W/flags ;;
+install)
+	[ -n "$S" ] || die "this system was not started from the built-in storage"; [ -f /tmp/.gale-trial ] && die "the running system is still on trial"
+	[ -f "$2" ] || die "no image"; [ "$(sha256sum < "$2" | cut -d' ' -f1)" = "$3" ] || die "the image does not match its checksum"
+	[ "$(dd if="$2" bs=512 skip=34 count=1 2>/dev/null | head -c 8)" = CHROMEOS ] && [ "$(dd if="$2" bs=512 skip=32802 count=1 2>/dev/null | head -c 4)" = hsqs ] || die "not a Google Wifi image"
+	[ $(($(wc -c < "$2") / 1024)) -lt $((MAXROOT + 16401)) ] || die "the image is too large"
+	n=$(dd if="$2" bs=512 skip=32802 count=1 2>/dev/null | tail -c +41 | hexdump -n 4 -e '1/4 "%u"'); [ "${n:-0}" -gt 1000000 ] && [ "$(wc -c < "$2")" -ge $((32802 * 512 + n)) ] || die "the image is incomplete"; sq=$n; lock
+	table || die "cannot read the partition table"; say "installing to copy $O while copy $S keeps running"
+	flags "$S=2,0,1" "$O=0,0,0" || die "could not prepare the partition table"
+	if [ $O = A ]; then at=4; dd if="$2" of=$W/sys bs=4096 skip=4 2>/dev/null; else at=32768; dd if="$2" bs=512 skip=34 2>/dev/null > $W/sys; fi
+	dd if=/dev/null of=$W/sys bs=4096 seek=$((($(wc -c < $W/sys) + 4095) / 4096)) 2>/dev/null
+	put $W/sys $at || die "copy $O could not be stored correctly; copy $S stays in use"; say "copy $O stored, $FIXED damaged blocks repaired"
+	n=$(($(wc -c < $W/sys) / 4096)); a=$(sha256sum < $W/sys); for i in 1 2; do echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; [ "$(rd $at $n | sha256sum)" = "$a" ] || die "copy $O failed its final check; copy $S stays in use"; done
+	flags "$S=1,0,1" "$O=2,1,0" || die "could not arm the trial start; copy $S stays in use"; mkdir -p $N; echo "$((16777216 + sq)) $(dd if="$2" bs=512 skip=34 2>/dev/null | head -c $((16777216 + sq)) | sha256sum | cut -d' ' -f1)" > $N/copy-$O; say "READY: copy $O gets one trial start at the next restart"; rm -rf $W ;;
+slot-ok) table && [ -n "$S" ] && [ "$(flag $S 5)" = 0 ] && echo no || echo yes ;;
+back) # go back to the other copy, if it worked before
+	lock; table; [ "$(flag "$O" 5)" = 1 ] || die "copy $O is not usable"; flags "$S=1,0,1" "$O=2,0,1" || die "could not change the table"; say "READY: copy $O starts at the next restart" ;;
+trial) # run at every start: confirms a trial, or restarts into the previous copy
+	[ -n "$S" ] && table || exit 0; [ "$(flag $S 5)" = 1 ] && { say "running copy $S"; exit 0; }
+	touch /tmp/.gale-trial; say "trial start of copy $S"; ok=0; i=0
+	while [ $i -lt ${GALE_LIMIT:-48} ]; do
+		if ip -4 addr show dev br-lan 2>/dev/null | grep -q "inet " && pidof uow >/dev/null && [ "$(ls /sys/class/ieee80211 2>/dev/null | wc -l)" -ge 2 ]; then ok=$((ok + 1)); else ok=0; fi
+		[ $ok -ge 6 ] && { lock wait; flags "$S=2,0,1" "$O=1,0,1" && rm -f /tmp/.gale-trial && say "copy $S works and is now the main copy; copy $O is the fallback"; rm -rf $W; exit 0; }
+		sleep 10; i=$((i + 1))
+	done
+	say "copy $S did not come up properly, going back to copy $O"; sync; sleep 2; ${GALE_REBOOT:-reboot} ;;
+check) # looks for damage in both copies and the partition tables, and repairs what it can
+	[ -n "$S" ] && [ ! -f /tmp/.gale-trial ] || die "not now"; lock; check_table && { check_copy $S; check_copy $O; } ;;
+*) grep "^# usage" "$0"; exit 1 ;;
+esac

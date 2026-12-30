@@ -1,0 +1,51 @@
+#!/bin/sh
+# Lets UniFi and Home Assistant start updates. The unit looks every hour at a web folder for a newer signed image (gale.update.url),
+# or a computer sends one into its memory (/tmp/gale-offer: latest, latest.sig, gw-<version>.bin; gone after a restart).
+# Then it reports an older UniFi version, so UniFi and Home Assistant's UniFi integration offer "Update". That click starts gale-update, never
+# Ubiquiti's firmware.
+# usage: gale-update-offer check | click | watch      ($W/offered = version and note on offer, $W/busy = version being installed; gale-ha reads both)
+URL=${GALE_URL:-$(uci -q get gale.update.url)}; KEY=${GALE_KEY:-/etc/gale-update.pub}; ST=${GALE_STATE:-/etc/unifi-openwrt/state/state.json}
+N=${GALE_NOTES:-/etc/unifi-openwrt}; W=${GALE_OFFER:-/tmp/.gale-offer}; BOX=${GALE_BOX:-/tmp/gale-offer}; UPD=${GALE_UPDATE:-/usr/sbin/gale-update}; SVC=${GALE_SVC:-/etc/init.d/unifi-openwrt}
+CUR=$(cat ${GALE_VERSION:-/etc/gale-version} 2>/dev/null || echo 0); LATEST=6.8.2.15592; OLDER=6.8.1.15000
+log() { logger -t gale-update "$*" 2>/dev/null; echo "$*"; }
+# a sent file is only linked, so it doesn't take up memory twice
+get() { if [ -f $BOX/latest ]; then ln -f "$BOX/$1" "$2" 2>/dev/null || cp "$BOX/$1" "$2" 2>/dev/null; else uclient-fetch -q -T 20 -O "$2" "$URL/$1" 2>/dev/null; fi; }
+# reads and verifies the notice: "version sha256 bytes file". 0 = newer image, 1 = nothing newer, 2 = could not find out
+notice() {
+	mkdir -p $W; rm -f $W/latest*; [ -f $BOX/latest ] || [ -n "$URL" ] || return 1; get latest $W/latest && get latest.sig $W/latest.sig || return 2
+	usign -V -q -m $W/latest -p $KEY -x $W/latest.sig 2>/dev/null || { log "update notice has a wrong signature, ignored"; return 2; }
+	read V SHA LEN FILE < $W/latest; case "$V$LEN" in ''|*[!0-9]*) return 2 ;; esac; case "$FILE" in ''|*/*|.*) return 2 ;; esac
+	[ "$V" -gt "$CUR" ] && [ "$V" != "$(cat $N/update-failed 2>/dev/null)" ]
+}
+seen() { sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' $ST | head -n 1; }
+report() { # version that UniFi sees
+	local i=0; grep -q "\"version\": *\"$1\"" $ST && return 0
+	$SVC stop; while [ -n "$(pidof uow)" ] && [ $i -lt 10 ] && [ "$SVC" != /bin/true ]; do sleep 1; i=$((i + 1)); done; sed -i "s/\(\"version\": *\"\)[^\"]*\"/\1$1\"/" $ST; $SVC start
+}
+check() {
+	local r; exec 7> $W.lock; flock 7; notice; r=$?
+	if [ $r = 0 ]; then [ "$(seen)" = $OLDER ] || seen > $N/version-normal; report $OLDER; [ "$(head -n 1 $W/offered 2>/dev/null)" = "$V" ] || { { echo $V; sed -n 2p $W/latest | tr -cd ' -~' | cut -c1-250; } > $W/.o; mv $W/.o $W/offered; log "update $V is available, offered in UniFi"; }
+	# nothing newer: back to the version from before the offer. A version that the add-on took over from UniFi itself is left alone
+	elif [ $r = 1 ]; then rm -f $W/offered; [ "$(seen)" != $OLDER ] || report "$(cat $N/version-normal 2>/dev/null || echo $LATEST)"; fi # when the notice cannot be read, everything stays as it is
+	flock -u 7; return 0
+}
+click() { # from UniFi (through the add-on's log) or Home Assistant (gale-ha); the lock makes sure that only one runs
+	[ -f /tmp/.gale-trial ] && return 0; exec 6> $W.click; flock -n 6 || { log "Update clicked again: already installing"; return 0; }
+	notice || { log "Update clicked, but there is no newer image: nothing installed"; flock -u 6; return 0; }
+	log "Update clicked: installing $V"; echo $V > $W/busy; rm -f $W/image $W/offered
+	if get "$FILE" $W/image && [ "$(wc -c < $W/image)" = "$LEN" ] && $UPD install $W/image $SHA; then
+		rm -f $W/image; echo $V > $N/update-pending; ${GALE_SAVE:-gale-settings save}; sync; log "restarting into the new system"; ${GALE_REBOOT:-reboot}
+	else rm -f $W/image; log "update $V was not installed, the running system stays"; rm -f $W/busy; check; fi; flock -u 6
+}
+result() { # after a restart: did the pending update make it?
+	local p; p=$(cat $N/update-pending 2>/dev/null) || return 0; while [ -f /tmp/.gale-trial ]; do sleep 5; done
+	if [ "$p" = "$CUR" ]; then log "update $p is running"; rm -f $N/update-failed; else log "update $p did not start properly, back on $CUR"; echo $p > $N/update-failed; fi; rm -f $N/update-pending
+}
+case "$1" in
+check) [ -f $W/busy ] && { log "an update is being installed right now"; exit 1; }; check ;;
+click) click ;;
+watch) mkdir -p $W; rm -f $W/busy # listens from the first moment, so an early click is not lost
+	( sleep ${GALE_WAIT:-60}; result; while :; do [ -f $W/busy ] || check; sleep ${GALE_EVERY:-3600}; done ) &
+	logread -f -e "UPGRADE requested to" | while read l; do case "$l" in *" uow["*"UPGRADE requested to"*) click ;; esac; done ;;
+*) grep "^# usage" "$0"; exit 1 ;;
+esac

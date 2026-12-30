@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# Asks devices with a good signal to move from 2.4 to 5 GHz (see /usr/sbin/gale-steer)
+START=99
+USE_PROCD=1
+start_service() {
+	[ "$(uci -q get gale.steer.enabled)" = 0 ] && { rm -f /tmp/gale-steer; return 0; }
+	procd_open_instance
+	procd_set_param command /usr/sbin/gale-steer
+	procd_set_param nice 5
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 30 0
+	procd_close_instance
+}
+service_triggers() { procd_add_reload_trigger gale; }
+reload_service() { restart; }

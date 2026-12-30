@@ -1,0 +1,8 @@
+# added to (or with "-" taken out of) OpenWrt's standard set for the Google Wifi
+-wpad-basic-mbedtls wpad-mbedtls hostapd-utils usteer lldpd
+kmod-nft-bridge kmod-veth
+rpcd rpcd-mod-iwinfo
+tc-tiny kmod-sched-core kmod-sched kmod-ifb
+uhttpd snmpd-ssl
+ucode-mod-socket
+unifi-openwrt

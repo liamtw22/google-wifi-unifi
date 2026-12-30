@@ -1,0 +1,74 @@
+#!/bin/sh
+# Carries the separate UniFi networks (such as IoT) over the wireless uplink. unifi-openwrt links only the main network when the
+# cable is out; UniFi access points send the other networks as tagged frames on the same link. This attaches those to their bridges.
+# While the add-on (0.6 and later) keeps a cable out of the main network, that cable also leaves the separate networks: a cable and a
+# wireless link that lead to the same place would send the same traffic in circles. Should such a circle ever form anyway, for example
+# because a newer add-on works differently, the wireless side leaves that network within seconds and stays out for ten minutes.
+# usage: gale-mesh-vlan once | watch
+HELD=${GALE_HELD:-/var/run/unifi-openwrt/mesh.held}; OUT=${GALE_OUT:-/var/run/gale-mesh-vlan.out}; LOOP=${GALE_LOOP:-/var/run/gale-mesh-vlan.loop}
+STORM=${GALE_STORM:-1500}; REST=${GALE_REST:-600} # broadcasts per second that no healthy home network reaches; seconds to stay out
+log() { logger -t gale-mesh-vlan "$*" 2>/dev/null; [ -n "$GALE_VERBOSE" ] && echo "$*"; return 0; }
+uplinks() { ubus call network.wireless status 2>/dev/null | jsonfilter -e "@.*.interfaces[@.section='unifi_mesh'].ifname" 2>/dev/null; }
+master() { local m; m=$(readlink /sys/class/net/$1/master 2>/dev/null); echo "${m##*/}"; }
+now() { local t x; read t x < /proc/uptime; echo ${t%%.*}; }
+# the cables' tagged ports go out, as long as the add-on holds the cables
+part() {
+	local c d p b
+	for c in $(cat $HELD 2>/dev/null); do
+		for d in /sys/class/net/$c.*; do
+			[ -d $d ] || continue; p=${d##*/}; b=$(master $p); case "$b" in br-uow*) ;; *) continue ;; esac
+			ip link set $p nomaster || return 1
+			grep -qx "$p $b" $OUT 2>/dev/null || { echo "$p $b" >> $OUT; log "$p leaves $b while the wireless uplink is in use"; }
+		done
+	done
+	return 0
+}
+# and come back when it lets them go and no tagged wireless port is left in that network
+rejoin() {
+	local p b x
+	[ -s $OUT ] || return 0; [ -s $HELD ] && return 0
+	while read p b; do
+		[ -d /sys/class/net/$p ] && [ -d /sys/class/net/$b/bridge ] && [ -z "$(master $p)" ] || continue
+		for x in $(uplinks); do [ -d /sys/class/net/$x.${b#br-uow} ] && ip link del $x.${b#br-uow}; done
+		ip link set $p master $b && log "$p is back in $b"
+	done < $OUT
+	rm -f $OUT
+}
+# is this network's wireless side out because of a loop?
+resting() { local t; [ -f $LOOP.$1 ] || return 1; read t < $LOOP.$1; [ $(($(now) - t)) -lt $REST ] && return 0; rm -f $LOOP.$1; log "network $1 may use the wireless uplink again"; return 1; }
+# A bridge's own counter only sees frames meant for everybody, so a loop shows as thousands per second. Three such seconds in a row count
+guard() {
+	local s b v p n t o h
+	for s in $(uplinks); do for b in /sys/class/net/br-uow*; do
+		[ -d $b/bridge ] || continue; b=${b##*/}; v=${b#br-uow}; p=$s.$v; case "$v" in ''|*[!0-9]*) continue ;; esac; [ "$(master $p)" = $b ] || continue
+		read n < /sys/class/net/$b/statistics/rx_packets; t=$(now); eval "o=\${N$v:-$n}; h=\${H$v:-0}; T=\${T$v:-$t}"; N=$((t - T)); [ $N -gt 0 ] || N=1
+		if [ $(((n - o) / N)) -gt $STORM ]; then h=$((h + 1)); else h=0; fi
+		[ $h -lt 3 ] || { ip link del $p; echo $t > $LOOP.$v; h=0; log "PROBLEM loop in network $v ($(((n - o) / N)) broadcasts per second): the wireless uplink leaves it for $((REST / 60)) minutes"; }
+		eval "N$v=$n; H$v=$h; T$v=$t"
+	done; done
+}
+once() {
+	local s b v p d
+	part || return 0
+	rejoin
+	for s in $(uplinks); do
+		[ -d /sys/class/net/$s ] || continue
+		for b in /sys/class/net/br-uow*; do
+			[ -d $b/bridge ] || continue
+			b=${b##*/}; v=${b#br-uow}; p=$s.$v
+			case "$v" in ''|*[!0-9]*) continue ;; esac; resting $v && continue
+			[ -d /sys/class/net/$p ] || ip link add link $s name $p type vlan id $v || continue
+			[ "$(master $p)" = $b ] || { ip link set $p master $b && log "network $v now uses the wireless uplink $s"; }
+			ip link set $p up
+		done
+		for d in /sys/class/net/$s.*; do # a network that was removed in UniFi
+			[ -d $d ] && [ ! -d /sys/class/net/br-uow${d##*.} ] && ip link del ${d##*/}
+		done
+	done
+	return 0
+}
+case "$1" in
+once) once ;;
+watch) while :; do once; guard; sleep 1; done ;;
+*) grep "^# usage" "$0"; exit 1 ;;
+esac

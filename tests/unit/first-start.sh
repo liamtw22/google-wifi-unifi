@@ -1,0 +1,9 @@
+. /t/setup.sh # settings of a unit that starts for the first time: must be safe on a home network
+printf "config interface 'loopback'\n\toption device 'lo'\n\nconfig device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan'\n\nconfig interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\toption netmask '255.255.255.0'\n\nconfig interface 'wan'\n\toption device 'wan'\n\toption proto 'dhcp'\n" > /etc/config/network; printf "config system\n\toption hostname 'OpenWrt'\n" > /etc/config/system
+rm -f /tmp/.gale-restored; sh /etc/uci-defaults/95-unifi-ap 2> o; g() { uci -q get "$1"; }
+is "asks for an address" "$(g network.lan.proto)$(g network.lan.ipaddr)" dhcp; is "never hands out addresses" "$(g dhcp.lan.ignore) $(g dhcp.lan.dhcpv4) $(g dhcp.lan.dhcpv6)$(g dhcp.lan.ra)" "1 disabled "; is "both sockets belong to the network" "$(g network.@device[0].ports)" "lan wan"; is "no router side" "$(g network.wan)" ""
+is "no password login" "$(g dropbear.@dropbear[0].RootPasswordAuth) $(grep -c '^root:!' /etc/shadow)" "off 1"; is "UniFi management is on" "$(g unifi-openwrt.main.enabled) $(g unifi-openwrt.main.apply) $(g unifi-openwrt.main.uplink_port)" "1 1 wan"
+is "nobody may use the Home Assistant connection yet" "$(g gale.ha.allow)" ""; echo "add_list gale.ha.allow='192.0.2.2'" > /etc/gale-home; sh /etc/uci-defaults/95-unifi-ap 2>/dev/null; is "home details are used if built in" "$(g gale.ha.allow)" 192.0.2.2
+uci set gale.steer.min_signal=-50; uci commit gale; touch /tmp/.gale-restored; uci set network.lan.proto=static; uci commit network; sh /etc/uci-defaults/95-unifi-ap 2>/dev/null; is "restored settings are left alone" "$(g network.lan.proto)" static
+uow -h > u 2>&1; ok "add-on can be started" 'grep -q -- "-doctor" u'
+finish first-start

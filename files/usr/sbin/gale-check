@@ -1,0 +1,31 @@
+#!/bin/sh
+# Looks after the unit's storage: checks both system copies, the partition tables and the saved settings once a day, repairs what it can,
+# and reports the result to the log and, if gale.check.report is set, to that address (for example a Home Assistant webhook).
+# usage: gale-check now | last | watch
+L=/tmp/gale-check; UPD=${GALE_UPDATE:-/usr/sbin/gale-update}; SET=${GALE_SETTINGS:-/usr/sbin/gale-settings}; MMC=${GALE_MMC:-/sys/block/mmcblk0/device}
+log() { logger -t gale-check "$*" 2>/dev/null; }
+settings() { # both saved copies must be good; a new save replaces a bad one
+	local n; n=$($SET status | grep -v "empty" | grep -c -- "-$"); [ "$n" = 0 ] && { echo "OK saved settings"; return; }
+	$SET save >/dev/null 2>&1; [ "$($SET status | grep -v "empty" | grep -c -- "-$")" = 0 ] && echo "REPAIRED saved settings: $n damaged copy replaced" || echo "PROBLEM saved settings: a copy is damaged and could not be replaced"
+}
+health() {
+	local a b e; read a b < $MMC/life_time; read e < $MMC/pre_eol_info; [ $((a)) -gt $((b)) ] || a=$b
+	[ $((e)) -ge 2 ] || [ $((a)) -ge 11 ] && echo "PROBLEM the storage chip reports it is near its end (used about $((a * 10))%)" || echo "OK storage chip: used $((a * 10 - 10)) to $((a * 10))% by its own count"
+	e=$(dmesg | grep -ciE "mmcblk0.*error|mmc0:.*(error|timeout)|SQUASHFS error"); [ "$e" = 0 ] && echo "OK no storage errors since the last start" || echo "PROBLEM $e storage errors in the system log since the last start"
+}
+now() {
+	local s=ok; nice -n 15 $UPD check > $L.new 2>&1; grep -q "^STOPPED" $L.new && { log "check postponed: $(cat $L.new)"; cat $L.new; rm -f $L.new; return 1; }
+	{ settings; health; } >> $L.new
+	grep -q "^REPAIRED" $L.new && s=repaired; grep -qvE "^(OK|REPAIRED) " $L.new && s=problem
+	{ echo "$s"; cat $L.new; } > $L; rm -f $L.new; log "result: $s. $(grep -vE "^OK " $L | tail -n +2 | tr '\n' ' ')"; touch $L.unsent; cat $L
+}
+report() {
+	local url; url=$(uci -q get gale.check.report); [ -f $L.unsent ] && [ -n "$url" ] || return 0
+	uclient-fetch -q -T 15 --header "Content-Type: application/json" --post-data "{\"unit\":\"$(uci -q get system.@system[0].hostname | tr -cd 'A-Za-z0-9 _.-')\",\"mac\":\"$(cat /sys/class/net/br-lan/address)\",\"version\":\"$(cat /etc/gale-version)\",\"state\":\"$(head -n 1 $L)\",\"text\":\"$(tail -n +2 $L | tr -d '"\\' | tr '\n' ';')\"}" -O /dev/null "$url" 2>/dev/null && rm -f $L.unsent || log "the report could not be sent, trying again in an hour"
+}
+case "$1" in
+now) now; report ;;
+last) cat $L 2>/dev/null || echo "no check yet" ;;
+watch) sleep ${GALE_WAIT:-600}; n=0; while :; do if [ $n -le 0 ] && [ ! -f /tmp/.gale-trial ]; then now >/dev/null && n=24; fi; report; n=$((n - 1)); sleep ${GALE_EVERY:-3600}; done ;;
+*) grep "^# usage" "$0"; exit 1 ;;
+esac

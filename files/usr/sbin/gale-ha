@@ -1,0 +1,309 @@
+#!/usr/bin/ucode
+// Shows this access point in Home Assistant through its ESPHome integration: storage wear, self-check, temperatures, Wi-Fi use and the
+// light with effects, and "Update" when a newer version was offered to it (gale-update-offer). Home Assistant connects to port 6053 and gets changes as they happen; only the addresses in gale.ha.allow may connect.
+// Settings (/etc/config/gale, section ha): enabled (1), port (6053), allow (list of addresses), name (device name).
+// usage: gale-ha            run the service
+//        gale-ha states     print every value once
+//        gale-ha effect <name> [seconds]   show an effect on the light (for a test without Home Assistant)
+import { create, AF_INET, SOCK_STREAM, SOL_SOCKET, SO_KEEPALIVE, IPPROTO_TCP, TCP_NODELAY } from 'socket';
+import * as fs from 'fs';
+import * as uloop from 'uloop';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+
+const LEDS = getenv('GALE_LEDS') || '/sys/class/leds', MMC = getenv('GALE_MMC') || '/sys/block/mmcblk0', FRAME = 40;
+const EFFECTS = [ 'Breathe', 'Pulse', 'Heartbeat', 'Blink', 'Strobe', 'Candle', 'Rainbow', 'Color fade', 'Color jump', 'Aurora', 'Ocean', 'Fire', 'Police' ];
+const uci = cursor(), bus = connect();
+const opt = (k, d) => uci.get('gale', 'ha', k) ?? d;
+const read = (p) => trim(fs.readfile(p) || '');
+const log = (s) => { system([ 'logger', '-t', 'gale-ha', s ]); };
+
+// ---- numbers and messages as the protocol wants them ----
+function varint(n) { let s = ''; while (n > 127) { s += chr(n % 128 + 128); n = int(n / 128); } return s + chr(n); }
+function float32(x) {
+	if (!x) return '\0\0\0\0';
+	let sign = x < 0 ? 128 : 0, e = 127; x = x < 0 ? -x : x; x *= 1.0;
+	while (x >= 2) { x /= 2; e++; } while (x < 1) { x *= 2; e--; }
+	let m = int((x - 1) * 8388608 + 0.5); if (m > 8388607) { m = 0; e++; }
+	return chr(m & 255, (m >> 8) & 255, ((e & 1) << 7) | (m >> 16), sign | (e >> 1));
+}
+function unfloat(b0, b1, b2, b3) {
+	let e = ((b3 & 127) << 1) | (b2 >> 7), m = ((b2 & 127) << 16) | (b1 << 8) | b0; if (!e) return 0.0;
+	let x = 1.0 + m / 8388608.0; for (; e > 127; e--) x *= 2; for (; e < 127; e++) x /= 2;
+	return b3 & 128 ? -x : x;
+}
+const F = {
+	str: (n, s) => length(s) ? varint(n * 8 + 2) + varint(length(s)) + s : '',
+	num: (n, v) => v ? varint(n * 8) + varint(+v) : '',
+	key: (n, v) => varint(n * 8 + 5) + chr(v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255),
+	flt: (n, v) => v ? varint(n * 8 + 5) + float32(v) : ''
+};
+// reads a message into { field: value }; fixed 32-bit fields come as { u: number, f: float }
+function parse(s) {
+	let r = {}, i = 0, n = length(s);
+	const vi = () => { for (let v = 0, m = 1, k = 0; k < 9; k++) { let c = ord(s, i++); if (c === null) return null; v += (c & 127) * m; m *= 128; if (c < 128) return v; } return null; };
+	while (i < n) {
+		let t = vi(); if (!t) return null;
+		let f = t >> 3, w = t & 7;
+		if (w == 0) r[f] = vi();
+		else if (w == 2) { let l = vi(); if (l === null || i + l > n) return null; r[f] = substr(s, i, l); i += l; }
+		else if (w == 5) { if (i + 4 > n) return null; let a = ord(s, i), b = ord(s, i + 1), c = ord(s, i + 2), d = ord(s, i + 3); r[f] = { u: a + b * 256 + c * 65536 + d * 16777216, f: unfloat(a, b, c, d) }; i += 4; }
+		else if (w == 1) i += 8;
+		else return null;
+	}
+	return r;
+}
+
+// ---- the light ----
+const light = { on: false, r: 1.0, g: 1.0, b: 1.0, level: 1.0, effect: 'None', speed: 100 };
+let shown = '', anim = null, t0 = 0, seed = 1 + clock()[1], rnd = 0.5, rndTo = 0.5, files = {};
+const COLORS = [ [ 'r', 'LED0_Red' ], [ 'g', 'LED0_Green' ], [ 'b', 'LED0_Blue' ] ];
+const clamp = (x) => x < 0 ? 0.0 : x > 1 ? 1.0 : x;
+const ms = () => { let c = clock(true); return c[0] * 1000 + int(c[1] / 1000000); };
+function put(r, g, b) {
+	let v = { r: int(clamp(r) * 255 + 0.5), g: int(clamp(g) * 255 + 0.5), b: int(clamp(b) * 255 + 0.5) }, k = `${v.r},${v.g},${v.b}`;
+	if (k == shown) return;
+	for (let c in COLORS) { let f = files[c[0]] ??= fs.open(`${LEDS}/${c[1]}/brightness`, 'w'); if (f) { f.seek(0); f.write(`${v[c[0]]}\n`); f.flush(); } }
+	shown = k;
+}
+function hue(h) { h = (h - int(h)) * 6; let i = int(h), f = h - i; return [ [ 1, f, 0 ], [ 1 - f, 1, 0 ], [ 0, 1, f ], [ 0, 1 - f, 1 ], [ f, 0, 1 ], [ 1, 0, 1 - f ] ][i % 6]; }
+const tri = (p) => p < 0.5 ? p * 2 : 2 - p * 2;               // 0 -> 1 -> 0
+const ease = (x) => x * x * (3 - 2 * x);                        // soft start and end
+const mix = (a, b, x) => [ a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * x, a[2] + (b[2] - a[2]) * x ];
+function along(list, p) { let n = length(list), x = p * n, i = int(x) % n; return mix(list[i], list[(i + 1) % n], ease(x - int(x))); }
+function flicker(step) { if (step) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; rndTo = ((seed >> 12) % 1000) / 1000.0; } rnd += (rndTo - rnd) * 0.35; return rnd; }
+let frame = 0;
+function draw() {
+	let c = [ light.r, light.g, light.b ], l = light.level, t = (ms() - t0) / 1000.0 * light.speed / 100.0; frame++;
+	const cyc = (s) => { let x = t / s; return x - int(x); };
+	switch (light.effect) {
+	case 'Breathe': { let e = ease(tri(cyc(4))); l *= 0.03 + 0.97 * e * e; break; }
+	case 'Pulse': { let p = cyc(1.6); l *= p < 0.15 ? p / 0.15 : (1 - (p - 0.15) / 0.85) ** 2; break; }
+	case 'Heartbeat': { let p = cyc(1.4), a = p < 0.16 ? tri(p / 0.16) : 0, b = p > 0.22 && p < 0.42 ? tri((p - 0.22) / 0.2) * 0.7 : 0; l *= 0.04 + 0.96 * (a > b ? a : b); break; }
+	case 'Blink': l *= cyc(1.5) < 0.5 ? 1 : 0; break;
+	case 'Strobe': l *= cyc(0.32) < 0.35 ? 1 : 0; break;
+	case 'Candle': c = [ 1.0, 0.42, 0.06 ]; l *= 0.45 + 0.55 * flicker(frame % 3 == 0); break;
+	case 'Fire': { let x = flicker(frame % 2 == 0); c = [ 1.0, 0.08 + 0.3 * x, 0.0 ]; l *= 0.35 + 0.65 * x; break; }
+	case 'Rainbow': c = hue(cyc(12)); break;
+	case 'Color fade': c = along([ [ 1, 0, 0 ], [ 0, 1, 0 ], [ 0, 0, 1 ] ], cyc(15)); break;
+	case 'Color jump': c = hue(int(cyc(6) * 6) / 6.0); break;
+	case 'Aurora': c = along([ [ 0, 1, 0.35 ], [ 0, 0.6, 1 ], [ 0.45, 0, 1 ], [ 0, 0.9, 0.7 ] ], cyc(20)); l *= 0.5 + 0.5 * ease(tri(cyc(7))); break;
+	case 'Ocean': c = along([ [ 0, 0.15, 1 ], [ 0, 0.7, 0.9 ], [ 0, 0.3, 0.8 ] ], cyc(14)); l *= 0.45 + 0.55 * ease(tri(cyc(5))); break;
+	case 'Police': { let p = cyc(1), q = p * 8 - int(p * 8); c = p < 0.5 ? [ 1, 0, 0 ] : [ 0, 0, 1 ]; l *= q < 0.55 ? 1 : 0; break; }
+	}
+	put(c[0] * l, c[1] * l, c[2] * l);
+}
+const locating = () => { let t = fs.readfile(`${LEDS}/LED0_Blue/trigger`); return t && !match(t, /\[none\]/); };
+let paused = false; // UniFi's "locate" blinks the light itself, so an effect waits for it
+let fade = null, flash = null; // a change of colour in progress; a short "flash" after which the light goes back
+const target = () => light.on ? [ light.r * light.level, light.g * light.level, light.b * light.level ] : [ 0, 0, 0 ];
+function tick() {
+	if (!anim) return;
+	if (fade) {
+		let x = (ms() - fade.t0) * 1.0 / fade.len; if (x < 1 && x >= 0) { put(...mix(fade.from, fade.to, ease(x))); anim.set(FRAME); return; }
+		put(...fade.to); fade = null; anim = null; return;
+	}
+	if (frame % 25 == 0) paused = locating(); if (paused) frame++; else try { draw(); } catch (x) { log(`effect ${light.effect} failed: ${x}`); light.effect = 'None'; return apply(); }
+	anim.set(FRAME);
+}
+function apply(len) { // len = time for the change in ms
+	fade = null;
+	if (light.on && light.effect != 'None') { if (!anim) { t0 = ms(); anim = uloop.timer(FRAME, tick); } return; }
+	if (anim) { anim.cancel(); anim = null; }
+	if (!len) return put(...target());
+	fade = { from: length(shown) ? map(split(shown, ','), (x) => x / 255.0) : [ 0, 0, 0 ], to: target(), t0: ms(), len }; anim = uloop.timer(FRAME, tick);
+}
+// UniFi also sets this light: while no effect runs, what it shows is taken over. Returns true if something changed
+function follow() {
+	if (anim || flash || locating()) return false;
+	let v = map(COLORS, (c) => +read(`${LEDS}/${c[1]}/brightness`)), k = join(',', v); if (k == shown) return false;
+	shown = k; let m = max(...v); light.on = m > 0; light.effect = 'None';
+	if (m) { light.level = m / 255.0; light.r = v[0] * 1.0 / m; light.g = v[1] * 1.0 / m; light.b = v[2] * 1.0 / m; }
+	return true;
+}
+
+// ---- values ----
+let air = {}, checkText = [ 'unknown' ];
+function radio(phy, what) {
+	if (what == 'temp') { for (let h in fs.glob('/sys/class/hwmon/hwmon*')) if (index(fs.realpath(h) || '', phy ? 'a800000.wifi' : 'a000000.wifi') >= 0) { let v = read(h + '/temp1_input'); return +v > 0 ? v / 1000.0 : null; } return null; } // 0 = radio has not measured yet
+	if (what == 'busy') { let s = bus.call(`hostapd.phy${phy}-ap0`, 'get_status'); let a = s?.airtime, was = air[phy]; if (!a?.time) return null; air[phy] = [ a.time, a.time_busy ]; // share of the time since the last look
+		return was && a.time > was[0] && a.time_busy >= was[1] ? 100.0 * (a.time_busy - was[1]) / (a.time - was[0]) : was ? null : 100.0 * a.time_busy / a.time; }
+	let n = null; for (let i = 0; i < 3; i++) { let c = bus.call(`hostapd.phy${phy}-ap${i}`, 'get_clients'); if (c) n = (n ?? 0) + length(filter(values(c.clients || {}), (x) => x.assoc)); }
+	return n;
+}
+function wear() { let v = max(...map(split(read(`${MMC}/device/life_time`), ' '), (x) => int(x, 16) || 0)); return v > 0 ? (v > 10 ? 100 : v * 10) : null; }
+function written() { let f = split(trim(replace(fs.readfile(`${MMC}/stat`) || '', / +/g, ' ')), ' '); return length(f) > 6 ? f[6] * 512.0 / 1048576 : null; }
+const check = () => { let t = fs.readfile('/tmp/gale-check'); checkText = t ? split(trim(t), '\n') : [ 'unknown' ]; return checkText; };
+const DIAG = 2, CONF = 1;
+// the system version: what runs, what is on offer, "1" while installing, and the note that came with it
+const OFFER = getenv('GALE_OFFER') || '/tmp/.gale-offer', OFFERCMD = getenv('GALE_OFFERCMD') || '/usr/sbin/gale-update-offer';
+function version() { let cur = read(getenv('GALE_VERSION') || '/etc/gale-version') || '0', busy = read(`${OFFER}/busy`), o = split(read(`${OFFER}/offered`), '\n'); return join('\n', [ cur, busy || o[0] || cur, busy ? '1' : '', busy ? '' : o[1] ?? '' ]); }
+// id, kind, name, every (seconds), value(), and for sensors: unit, decimals, class, state class
+const ENT = [
+	{ id: 'system', kind: 'update', name: 'System', cls: 'firmware', cat: CONF, every: 4, get: version },
+	{ id: 'light', kind: 'light', name: 'Ring light', icon: 'mdi:led-on' },
+	{ id: 'effect_speed', kind: 'number', name: 'Ring light effect speed', icon: 'mdi:speedometer', cat: CONF, unit: '%' },
+	{ id: 'run_check', kind: 'button', name: 'Run storage check', icon: 'mdi:harddisk', cat: DIAG },
+	{ id: 'problem', kind: 'binary', name: 'Storage problem', cls: 'problem', cat: DIAG, every: 15, get: () => { let s = check()[0]; return s == 'unknown' ? null : s == 'problem'; } },
+	{ id: 'check', kind: 'text', name: 'Storage check', icon: 'mdi:clipboard-check-outline', cat: DIAG, every: 15, get: () => {
+		let t = check(), bad = filter(slice(t, 1), (l) => !match(l, /^OK /)); return t[0] == 'unknown' ? 'Not run yet' : length(bad) ? substr(join('; ', bad), 0, 250) : 'All OK'; } },
+	{ id: 'checked', kind: 'sensor', name: 'Last storage check', cat: DIAG, every: 15, cls: 'timestamp', get: () => fs.stat('/tmp/gale-check')?.mtime },
+	{ id: 'wear', kind: 'sensor', name: 'Storage wear', icon: 'mdi:harddisk', cat: DIAG, every: 600, unit: '%', get: wear },
+	{ id: 'reserve', kind: 'text', name: 'Storage reserve', icon: 'mdi:harddisk', cat: DIAG, every: 600, get: () => ({ '1': 'Normal', '2': 'Low', '3': 'Nearly used up' })[`${int(read(`${MMC}/device/pre_eol_info`), 16)}`] ?? 'Unknown' },
+	{ id: 'written', kind: 'sensor', name: 'Storage written since restart', icon: 'mdi:harddisk', cat: DIAG, every: 300, unit: 'MB', dec: 1, cls: 'data_size', sc: 2, get: written },
+	{ id: 'temp24', kind: 'sensor', name: '2.4 GHz temperature', cat: DIAG, every: 60, unit: '°C', cls: 'temperature', sc: 1, get: () => radio(0, 'temp') },
+	{ id: 'temp5', kind: 'sensor', name: '5 GHz temperature', cat: DIAG, every: 60, unit: '°C', cls: 'temperature', sc: 1, get: () => radio(1, 'temp') },
+	{ id: 'busy24', kind: 'sensor', name: '2.4 GHz channel use', icon: 'mdi:wifi', cat: DIAG, every: 60, unit: '%', sc: 1, get: () => radio(0, 'busy') },
+	{ id: 'busy5', kind: 'sensor', name: '5 GHz channel use', icon: 'mdi:wifi', cat: DIAG, every: 60, unit: '%', sc: 1, get: () => radio(1, 'busy') },
+	{ id: 'clients24', kind: 'sensor', name: '2.4 GHz devices', icon: 'mdi:devices', cat: DIAG, every: 15, sc: 1, get: () => radio(0, 'clients') },
+	{ id: 'clients5', kind: 'sensor', name: '5 GHz devices', icon: 'mdi:devices', cat: DIAG, every: 15, sc: 1, get: () => radio(1, 'clients') },
+	{ id: 'steer', kind: 'switch', name: '5 GHz steering', icon: 'mdi:wifi-arrow-up', cat: CONF, every: 15, get: () => { uci.unload('gale'); return uci.get('gale', 'steer', 'enabled') != '0'; } },
+	{ id: 'moved', kind: 'sensor', name: 'Moved to 5 GHz since restart', icon: 'mdi:wifi-arrow-up', cat: DIAG, every: 15, sc: 2, get: () => json(fs.readfile('/tmp/gale-steer') || 'null')?.moved },
+	{ id: 'link', kind: 'sensor', name: 'Ethernet speed', icon: 'mdi:ethernet', cat: DIAG, every: 60, unit: 'Mbit/s', cls: 'data_rate', get: () => { let v = read('/sys/class/net/wan/speed'); return +v > 0 ? +v : 0; } }
+];
+// every entity needs a fixed number of its own; it comes from the id, so it stays the same over updates
+function hash(s) { let h = 2166136261; for (let i = 0; i < length(s); i++) { h = h ^ ord(s, i); h = (h * 403 + ((h & 255) << 24)) & 0xffffffff; } return h; }
+let byKey = {}; for (let e in ENT) { e.key = hash(e.id); byKey[`${e.key}`] = e; e.next = 0; }
+
+const T = { light: 15, sensor: 16, text: 18, binary: 12, number: 49, button: 61, switch: 17, update: 116 };
+function describe(e) {
+	let s = F.str(1, e.id) + F.key(2, e.key) + F.str(3, e.name);
+	switch (e.kind) {
+	case 'light': s += F.num(12, 35); for (let x in [ 'None', ...EFFECTS ]) s += F.str(11, x); s += F.str(14, e.icon) + F.num(15, e.cat); break;
+	case 'sensor': s += F.str(5, e.icon) + F.str(6, e.unit) + F.num(7, e.dec) + F.str(9, e.cls) + F.num(10, e.sc) + F.num(13, e.cat); break;
+	case 'text': s += F.str(5, e.icon) + F.num(7, e.cat); break;
+	case 'binary': s += F.str(5, e.cls) + F.str(8, e.icon) + F.num(9, e.cat); break;
+	case 'number': s += F.str(5, e.icon) + F.flt(6, 25) + F.flt(7, 400) + F.flt(8, 25) + F.num(10, e.cat) + F.str(11, e.unit) + F.num(12, 2); break;
+	case 'switch': s += F.str(5, e.icon) + F.num(8, e.cat); break;
+	case 'button': s += F.str(5, e.icon) + F.num(7, e.cat); break;
+	case 'update': s += F.str(5, e.icon) + F.num(7, e.cat) + F.str(8, e.cls); break;
+	}
+	return s;
+}
+function state(e) { // [ message type, message ]
+	let v = e.val, k = F.key(1, e.key);
+	switch (e.kind) {
+	case 'light': return [ 24, k + F.num(2, light.on) + F.flt(3, light.level) + F.flt(4, light.r) + F.flt(5, light.g) + F.flt(6, light.b) + F.str(9, light.effect) + F.flt(10, 1) + F.num(11, 35) ];
+	case 'number': return [ 50, k + F.flt(2, light.speed) ];
+	case 'sensor': return [ 25, k + (v === null ? F.num(3, 1) : F.flt(2, v)) ];
+	case 'text': return [ 27, k + (v === null ? F.num(3, 1) : F.str(2, v)) ];
+	case 'switch': return [ 26, k + F.num(2, v) ];
+	case 'update': { let x = split(v || '', '\n'); return [ 117, k + (v ? F.num(3, x[2] == '1') + F.str(6, x[0]) + F.str(7, x[1]) + F.str(8, 'OpenWrt and UniFi add-on') + F.str(9, x[3]) : F.num(2, 1)) ]; }
+	case 'binary': return [ 21, k + (v === null ? F.num(3, 1) : F.num(2, v)) ];
+	}
+}
+
+// ---- connections ----
+let clients = [], refused = {}, poll;
+function send(c, type, body) {
+	c.out += '\0' + varint(length(body)) + varint(type) + body;
+	while (length(c.out)) {
+		let n = c.sock.send(c.out); if (n === null || n < 1) break;
+		c.out = substr(c.out, n);
+	}
+	if (length(c.out) > 65536) c.dead = true;
+}
+function drop(c, why) { if (!c.sock) return; c.handle?.delete(); c.sock.close(); c.sock = null; clients = filter(clients, (x) => x !== c); log(`${c.peer} disconnected (${why})`); }
+function tell(e) { let s = state(e); if (s) for (let c in clients) if (c.subscribed && c.sock) send(c, s[0], s[1]); }
+const same = (a, b, d) => a === b || (type(a) in [ 'int', 'double' ] && type(b) in [ 'int', 'double' ] && sprintf(`%.${d ?? 0}f`, a) == sprintf(`%.${d ?? 0}f`, b));
+function refresh(all) {
+	let now = ms();
+	if (follow()) tell(ENT[0]);
+	for (let e in ENT) if (e.get && (all || now >= e.next)) {
+		let v; try { v = e.get(); } catch (x) { v = null; }
+		e.next = now + e.every * 1000; if (!same(v, e.val, e.dec) || !e.known) { e.val = v; e.known = true; tell(e); }
+	}
+}
+function command(type, m) {
+	let e = m?.[1]?.u === null ? null : byKey[`${m?.[1]?.u}`]; if (!e) return;
+	if (type == 32 && e.kind == 'light') {
+		if (flash) { flash.timer.cancel(); for (let k in flash.was) light[k] = flash.was[k]; flash = null; }
+		let effect = light.effect, was = { ...light };
+		if (m[2]) light.on = !!m[3];
+		if (m[4]) light.level = clamp(m[5]?.f ?? 0);
+		if (m[6]) { let r = clamp(m[7]?.f ?? 0), g = clamp(m[8]?.f ?? 0), b = clamp(m[9]?.f ?? 0), x = max(r, g, b); if (x > 0) { light.r = r / x; light.g = g / x; light.b = b / x; } }
+		if (m[18]) light.effect = (m[19] in EFFECTS) ? m[19] : 'None';
+		if (light.on && light.level <= 0) light.level = 1.0;
+		if (light.effect != effect) { t0 = ms(); }
+		if (m[16]) {
+			if (light.level <= 0) light.level = 1.0;
+			apply(); flash = { was, timer: uloop.timer(max(200, min(m[17] ?? 2000, 60000)), () => { for (let k in was) light[k] = was[k]; flash = null; apply(300); tell(e); }) };
+		} else apply(m[14] ? min(m[15] ?? 0, 600000) : 400);
+		tell(e);
+	} else if (type == 51 && e.kind == 'number') {
+		let v = m[2]?.f ?? 0; light.speed = v < 25 ? 25 : v > 400 ? 400 : int(v + 0.5); tell(e);
+	} else if (type == 33 && e.kind == 'switch') {
+		let on = m[2] ? '1' : '0'; uci.unload('gale'); uci.set('gale', 'steer', 'steer'); uci.set('gale', 'steer', 'enabled', on); uci.commit('gale');
+		log(`5 GHz steering turned ${m[2] ? 'on' : 'off'} from Home Assistant`); system([ '/etc/init.d/gale-steer', 'restart' ]); e.val = !!m[2]; tell(e);
+	} else if (type == 118 && e.kind == 'update') { // 1 = install, 2 = look for a newer one
+		if (m[2] == 1) log('update started from Home Assistant');
+		if (m[2] in [ 1, 2 ]) uloop.process(OFFERCMD, [ m[2] == 1 ? 'click' : 'check' ], {}, () => { e.next = 0; refresh(); });
+	} else if (type == 62 && e.kind == 'button' && e.id == 'run_check') {
+		log('storage check started from Home Assistant'); uloop.process('/usr/sbin/gale-check', [ 'now' ], {}, () => { for (let x in ENT) x.next = 0; refresh(); });
+	}
+}
+function info() {
+	let v = read('/etc/gale-version'), os = match(fs.readfile('/etc/os-release') || '', /\nVERSION="([^"]*)"/);
+	return F.str(2, 'google-wifi-' + substr(replace(read('/sys/class/net/br-lan/address'), /:/g, ''), -6)) + F.str(3, uc(read('/sys/class/net/br-lan/address'))) + F.str(4, '2026.8.0') + F.str(6, 'Google Wifi')
+		+ F.str(8, 'Google.Google Wifi (OpenWrt)') + F.str(9, `${v || os?.[1] || '0'}`) + F.str(12, 'Google') + F.str(13, opt('name', uci.get('system', '@system[0]', 'hostname') || 'Google Wifi'));
+}
+function handle(c, type, body) {
+	switch (type) {
+	case 1: send(c, 2, F.num(1, 1) + F.num(2, 10) + F.str(3, 'gale-ha') + F.str(4, 'google-wifi-' + substr(replace(read('/sys/class/net/br-lan/address'), /:/g, ''), -6))); break;
+	case 3: send(c, 4, ''); break;
+	case 5: send(c, 6, ''); c.dead = 'closed by Home Assistant'; break;
+	case 7: send(c, 8, ''); break;
+	case 9: send(c, 10, info()); break;
+	case 11: for (let e in ENT) send(c, T[e.kind], describe(e)); send(c, 19, ''); break;
+	case 20: c.subscribed = true; refresh(); for (let e in ENT) { let s = state(e); if (s) send(c, s[0], s[1]); } break;
+	case 32: case 33: case 51: case 62: case 118: command(type, parse(body)); break;
+	}
+}
+function receive(c) {
+	for (;;) {
+		let d = c.sock.recv(4096);
+		if (d === null) break; // nothing more for now
+		if (!length(d)) return drop(c, 'connection closed');
+		c.in += d; if (length(d) < 4096) break;
+	}
+	c.seen = ms();
+	while (length(c.in)) {
+		if (ord(c.in, 0) != 0) return drop(c, 'encrypted or unknown request');
+		let i = 1, part = [], ok = true;
+		for (let k = 0; k < 2 && ok; k++) { let v = 0, m = 1, b = 255; while (b > 127 && m < 1e9) { b = ord(c.in, i++); if (b === null) { ok = false; break; } v += (b & 127) * m; m *= 128; } push(part, v); }
+		if (!ok) break;
+		if (part[0] > 16384) return drop(c, 'message too long');
+		if (length(c.in) < i + part[0]) break;
+		let body = substr(c.in, i, part[0]); c.in = substr(c.in, i + part[0]);
+		try { handle(c, part[1], body); } catch (x) { log(`request ${part[1]} failed: ${x}\n${x.stacktrace?.[0]?.context ?? ''}`); } if (c.dead) return drop(c, c.dead === true ? 'too slow' : c.dead);
+	}
+}
+function serve() {
+	let port = +opt('port', 6053), allow = getenv('GALE_ALLOW') || opt('allow', []); if (type(allow) != 'array') allow = split(trim(allow), /[ ,]+/);
+	let srv = create(AF_INET, SOCK_STREAM); srv.setopt(SOL_SOCKET, 2, 1); // 2 = may reuse the address right after a restart
+	if (!srv.bind({ address: '0.0.0.0', port }) || !srv.listen(4)) { log(`port ${port} is not available: ${srv.error()}`); exit(1); }
+	uloop.init(); follow(); refresh(true);
+	uloop.handle(srv, () => {
+		let who = {}, s = srv.accept(who, 0x800); if (!s) return; // 0x800 = do not wait
+		if (!(who.address in allow)) { if (!refused[who.address]) log(`refused a connection from ${who.address}`); refused[who.address] = true; s.close(); return; }
+		s.setopt(SOL_SOCKET, SO_KEEPALIVE, 1); s.setopt(IPPROTO_TCP, TCP_NODELAY, 1);
+		let c = { sock: s, peer: who.address, in: '', out: '', seen: ms() }; if (length(clients) >= 4) drop(clients[0], 'too many connections');
+		push(clients, c); c.handle = uloop.handle(s, () => receive(c), uloop.ULOOP_READ); log(`${c.peer} connected`);
+	}, uloop.ULOOP_READ);
+	poll = uloop.timer(2000, () => {
+		for (let c in clients) { if (length(c.out)) send(c, 7, ''); if (c.dead || ms() - c.seen > 150000) drop(c, 'no answer'); }
+		if (length(clients)) refresh(); else follow();
+		poll.set(2000);
+	});
+	for (let sig in [ 'TERM', 'INT' ]) uloop.signal(sig, () => uloop.end());
+	log(length(allow) ? `ready on port ${port} for ${join(', ', allow)}` : 'no address may connect yet: set gale.ha.allow'); uloop.run();
+}
+
+if (ARGV[0] == 'states') {
+	follow();
+	for (let e in ENT) if (e.get) printf('%-32s %s\n', e.name, e.get() ?? 'unknown'); else if (e.kind == 'light') printf('%-32s %s\n', e.name, light.on ? `on ${shown}` : 'off');
+} else if (ARGV[0] == 'effect') {
+	if (!(ARGV[1] in EFFECTS)) { print(`effects: ${join(', ', EFFECTS)}\n`); exit(1); }
+	uloop.init(); follow(); let was = { ...light }; light.on = true; light.effect = ARGV[1]; if (!light.level) light.level = 1.0; apply();
+	uloop.timer(int((+ARGV[2] || 6) * 1000), () => uloop.end()); uloop.run(); for (let k in was) light[k] = was[k]; apply();
+} else serve();

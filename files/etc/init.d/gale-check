@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+# daily storage check, and the optional split of the Wi-Fi radios over the processor cores
+START=99
+USE_PROCD=1
+start_service() {
+	/usr/sbin/gale-tune apply
+	procd_open_instance
+	procd_set_param command /usr/sbin/gale-check watch
+	procd_set_param respawn 3600 60 0
+	procd_close_instance
+}

@@ -1,0 +1,96 @@
+#!/usr/bin/ucode
+// Asks devices that sit on 2.4 GHz with a good signal to move to 5 GHz of the same network (802.11v "BSS transition" request).
+// It is only a request: nothing is cut off or refused, and a device that stays is asked less and less often. UniFi's own
+// "Band Steering" setting has no effect on this unit, so this does the job.
+// Asked are only devices that know 802.11v and 5 GHz, and only while 5 GHz is really on (not during its radar check).
+// Settings (/etc/config/gale, section steer): enabled (1), min_signal (-62 dBm), network (list; default: every network on both bands
+// except those with "iot" in the name and UniFi's hidden "element-" one).
+// usage: gale-steer          run the service
+//        gale-steer status   print who is on 2.4 GHz and what would be done
+import * as fs from 'fs';
+import * as uloop from 'uloop';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+
+const FAKE = getenv('GALE_STEER_FAKE'), STATE = getenv('GALE_STEER_STATE') || '/tmp/gale-steer', STEP = +(getenv('GALE_STEER_STEP') || 5000); // the first is a file with made-up answers, for tests
+const WAIT = [ 20, 60, 300, 900, 3600 ]; // seconds before the first, second, ... request; the last one repeats
+const uci = cursor(), bus = FAKE ? null : connect();
+const opt = (k, d) => uci.get('gale', 'steer', k) ?? d;
+const log = (s) => { if (FAKE) { print(s, '\n'); fs.stdout.flush(); } else system([ 'logger', '-t', 'gale-steer', s ]); };
+const now = () => { let c = clock(true); return (c[0] + c[1] / 1000000000.0) * 5000 / STEP; };
+function call(obj, method, args) {
+	if (!FAKE) return bus.call(obj, method, args);
+	if (method == 'bss_transition_request') { log(`REQUEST ${obj} ${args}`); return {}; }
+	return json(fs.readfile(FAKE))[obj]?.[method];
+}
+const objects = () => filter(FAKE ? keys(json(fs.readfile(FAKE))) : bus.list(), (x) => match(x, /^hostapd\.phy[0-9]+-ap[0-9]+$/));
+const minSignal = +opt('min_signal', -62) || -62;
+let only = opt('network'); if (only && type(only) != 'array') only = [ only ];
+const wanted = (ssid) => length(ssid) && (only ? ssid in only : !match(ssid, /[Ii][Oo][Tt]/) && !match(ssid, /^element-/));
+
+let seen5 = {};                // devices once seen on 5 GHz, so they can use it
+let devs = {};                 // address -> { since, tries, next, asked, left }
+let stat = { moved: 0, asked: 0 }, token = 0;
+
+// 5 GHz: from what the device said when it joined, or because it has been there. 802.11v: bit 19 of its extended capabilities
+const can5 = (mac, c) => !!seen5[mac] || !!match(c.signature || '', /vhtcap:/);
+const can11v = (c) => !!((c.extended_capabilities?.[2] ?? 0) & 8);
+const up = (s) => s?.status == 'ENABLED' && !s?.dfs?.cac_active;
+
+function look() { // -> list of { obj, ssid, target, clients } for each 2.4 GHz network with a 5 GHz twin
+	let low = [], high = {};
+	for (let o in objects()) {
+		let s = call(o, 'get_status'); if (!s?.freq || !wanted(s.ssid)) continue;
+		if (s.freq < 3000) push(low, { obj: o, ssid: s.ssid });
+		else { high[s.ssid] = { obj: o, up: up(s) }; for (let mac, c in call(o, 'get_clients')?.clients || {}) if (c.assoc) seen5[mac] = s.ssid; }
+	}
+	for (let l in low) { l.target = high[l.ssid]; l.clients = call(l.obj, 'get_clients')?.clients || {}; }
+	return filter(low, (l) => l.target);
+}
+function reason(mac, c, target) { // why a device is left alone, or null
+	if (!c.authorized) return 'not fully joined yet';
+	if (!can5(mac, c)) return 'not known to support 5 GHz';
+	if (!can11v(c)) return 'does not support 802.11v';
+	if (!target.up) return '5 GHz is not on at the moment';
+	if (!(c.signal >= minSignal && c.signal < 0)) return `signal ${c.signal} dBm is too weak for 5 GHz`;
+	return null;
+}
+function ask(l, mac) {
+	let nr = call(l.target.obj, 'rrm_nr_get_own')?.value?.[2]; if (!nr) return false;
+	token = token % 255 + 1; // number of the message, must not be 0
+	return call(l.obj, 'bss_transition_request', { addr: mac, dialog_token: token, disassociation_imminent: false, disassociation_timer: 0, validity_period: 100, neighbors: [ nr ], abridged: true }) !== false;
+}
+function save() { let t = STATE + '.new'; if (fs.writefile(t, sprintf('%J\n', stat))) fs.rename(t, STATE); }
+function step() {
+	let t = now(), here = {}, changed = false, nets = look();
+	for (let l in nets) for (let mac, c in l.clients) {
+		if (!c.assoc) continue;
+		let d = devs[mac] ??= { tries: 0 }; here[mac] = true;
+		if (d.left != null || d.since == null) { // it just came: a device that comes back soon after it moved prefers 2.4 GHz, so leave it for longer
+			if (d.left != null) { if (d.moved && t - d.left < 180) d.tries = max(d.tries, 2) + 1; else if (t - d.left > 600) d.tries = 0; }
+			d.since = t; d.left = null; d.moved = false; d.next = t + WAIT[min(d.tries, 4)];
+		}
+		if (t < d.next || reason(mac, c, l.target)) continue;
+		if (ask(l, mac)) { d.asked = t; d.tries++; stat.asked++; changed = true; log(`asked ${mac} (${c.signal} dBm) to move to 5 GHz, request ${d.tries}`); }
+		d.next = t + WAIT[min(d.tries, 4)];
+	}
+	let on5 = {}; for (let l in nets) for (let mac, c in call(l.target.obj, 'get_clients')?.clients || {}) if (c.assoc) on5[mac] = true;
+	for (let mac, d in devs) {
+		if (d.asked && on5[mac]) { stat.moved++; changed = true; d.moved = true; log(`${mac} moved to 5 GHz ${int(t - d.asked + 0.5)} s after the request`); d.asked = null; if (d.left == null) d.left = t; }
+		else if (d.asked && t - d.asked > 30) { if (here[mac]) log(`${mac} stayed on 2.4 GHz`); d.asked = null; }
+		if (!here[mac] && d.left == null) d.left = t;
+		if (d.left != null && t - d.left > 3600) delete devs[mac];
+	}
+	if (length(seen5) > 300) seen5 = {};
+	if (changed) save();
+}
+
+if (ARGV[0] == 'status') {
+	let nets = look(), n = 0; if (!length(nets)) print('no network is on both bands\n');
+	for (let l in nets) { printf('%s: 5 GHz is %s\n', l.ssid, l.target.up ? 'on' : 'not on'); for (let mac, c in l.clients) { n++; printf('  %s %d dBm: %s\n', mac, c.signal, reason(mac, c, l.target) ?? 'will be asked to move'); } }
+	print(`${n} devices on 2.4 GHz; since the start asked ${json(fs.readfile(STATE) || '{}').asked ?? 0}, moved ${json(fs.readfile(STATE) || '{}').moved ?? 0}\n`);
+} else {
+	uloop.init(); save(); let timer; timer = uloop.timer(1, () => { try { step(); } catch (x) { log(`check failed: ${x}`); } timer.set(STEP); });
+	for (let sig in [ 'TERM', 'INT' ]) uloop.signal(sig, () => uloop.end());
+	log(`ready, asks from ${minSignal} dBm up`); uloop.run();
+}

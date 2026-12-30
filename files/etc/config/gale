@@ -1,0 +1,12 @@
+# Updates: a web folder with the signed set (latest, latest.sig, gw-<version>.bin) that is looked at every hour. Started from UniFi or Home Assistant only
+config update 'update'
+
+# Home Assistant connection (gale-ha). Without a name the unit's host name is used. Only the listed addresses may connect, so add Home Assistant's:
+#   uci add_list gale.ha.allow='<address>'; uci commit gale; /etc/init.d/gale-ha restart
+config ha 'ha'
+	option enabled '1'
+
+# Asks devices that know 802.11v to move from 2.4 to 5 GHz (gale-steer). Without a "list network" it covers every network on both bands except IoT ones
+config steer 'steer'
+	option enabled '1'
+	option min_signal '-62'
